@@ -33,8 +33,7 @@ from .powfix import fix_unary_pow
 from .budget import (CALL_LIMIT, CREDIT_LIMIT, HARD_ROOM, LATE_FROM, LOW_BUDGET, PRICING, Budget, LateRules, call_credits,
                      exact_case, worst_case)  # SAFETY / RESERVE_OUTPUT are read per pipeline (Pipeline.rules)
 from .fallback import fallback_module
-from .images import (data_url, object_closeup, painted_views, photo_background, photo_pair, photo_square, png_data_url, to_jpeg,
-                     view_sheet, zoomed_views)
+from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
 from .stretch import stretches_by_edits, stretches_whole_object
 
 SOL = "gpt-6.2-sol"
@@ -131,23 +130,6 @@ P12_TOKENS_PER_IMAGE = 1500  # below the full limit; meant to stay above the rea
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
 GRID_VIEW = RenderOptions(lighting="neutral")
-
-# Photo close-ups: from round PAIR_STEP + 1 on (run_steps switches them on before the planner fits that round; they stay on for
-# every later rewrite request: the later rounds, the tail, the round-12 astra patch, wall re-sends and the end-stage rewrites),
-# rewrite_call shows the parent's four close-ups
-#   painted  on the photo's own background colour (images.photo_background; none when the background is white): the parent's
-#            FRONT_JUDGE views rendered again with bg_color = that colour, cut at the windows framed on its white render
-#            (images.painted_views); one more render per parent (PatientRenderer.render_aid), counted against the render cap
-#            like every render and made only while the chain renders are under CHAIN_ROOM; a failed or refused one shows the
-#            white views and leaves the give-up and timeout counts as they were;
-#   paired   each beside a square crop of the photo around the object (images.photo_square / photo_pair);
-# and adds PAINT_NOTE / PAIR_NOTE to the line that introduces them. Nothing else changes: same calls, ids, models, efforts,
-# caps and admission (the notes count in the chars / 3 estimate).
-PAIR_STEP = 8  # step index (the ninth rewrite round)
-PAINT_NOTE = (" These four close-ups show the module on the photo's own background colour (the judge's views use white), so "
-              "its tones and pale parts can be compared directly with the photo.")
-PAIR_NOTE = (" Each close-up is a pair: on the left the photo, cropped to the object; on the right the module from that camera, "
-             "at the same size. Compare them part by part.")
 
 WRAPPER = """
 function __drawCalls404(root) {
@@ -542,16 +524,6 @@ class PatientRenderer:
     def render(self, source: str, options: RenderOptions, room: int = 0) -> bytes:
         return self._counted(source, options, room)
 
-    def render_aid(self, source: str, options: RenderOptions) -> bytes:
-        """A render that only aids a request (the painted close-ups): counted against the render cap like every render and
-        refused once the chain renders reach CHAIN_ROOM (so it never takes a render the ship stage keeps); the give-up,
-        timeout and refusal counts are restored afterwards, so a failed or refused one changes nothing else in the chain."""
-        saved = (self.give_ups, self.exceeded, self.refused)
-        try:
-            return self._counted(source, options, CHAIN_ROOM)
-        finally:
-            self.give_ups, self.exceeded, self.refused = saved
-
     def over(self, room: int) -> bool:
         return self.cap > 0 and len(self.rendered) >= self.cap - room
 
@@ -685,8 +657,6 @@ class Candidate:
     fixes: list[str] = field(default_factory=list)
     notes: str = ""
     shots: list[bytes] = field(default_factory=list)
-    white: bytes = b""  # its FRONT_JUDGE render (white background), kept to frame the painted close-ups
-    painted: list[bytes] | None = None  # its close-ups on the photo's background colour, once made
 
 
 @dataclass
@@ -886,9 +856,6 @@ class Pipeline:
         self.salt = 0
         self.end_others: list[Candidate] = []  # set by run_stages before the end steps
         self.capped: set[int] = set()  # request ids whose reply stopped at its output cap (incomplete, reason max_output_tokens)
-        self.pairs_on = False  # set by run_steps from round PAIR_STEP + 1 on; never cleared
-        self.pair_background: str | None = None  # the photo's background colour (None: white, no painted views)
-        self.pair_square: Image.Image | None = None  # the square photo crop shown beside each close-up
 
     def wrap(self, raw: str, wrapper: str | None = None) -> str:
         return normalize(raw, self.wrapper if wrapper is None else wrapper)
@@ -1272,10 +1239,9 @@ class Pipeline:
 
     def rewrite_call(self, request_id: int, model: str, effort: str, parent: Candidate, focus: str = "", extra: str = "",
                      patch_edit: bool = False) -> Call:
-        shown, note = self.photo_views(parent) if self.pairs_on else (parent.views, "")
-        views = [{"type": "input_image", "image_url": data_url(view), "detail": "high"} for view in shown]
+        views = [{"type": "input_image", "image_url": data_url(view), "detail": "high"} for view in parent.views]
         call = self.module_call(request_id, model, effort, [
-            {"type": "input_text", "text": "Current module, in order: 30 degrees left, 30 degrees right, from slightly below, from above; then the second-stage grid." + note},
+            {"type": "input_text", "text": "Current module, in order: 30 degrees left, 30 degrees right, from slightly below, from above; then the second-stage grid."},
             *views,
             {"type": "input_image", "image_url": data_url(parent.sides), "detail": "high"},
             {"type": "input_text", "text": prompts.rewrite_template("patch" if patch_edit else "full", self.plan.keep_dark).format(
@@ -1296,41 +1262,6 @@ class Pipeline:
         prev = self.last_output.get(kind)
         return cap if not prev else min(cap, max(LAST_FLOOR, int(LAST_SLOPE * prev + LAST_MARGIN)))
 
-    def pairs_start(self) -> None:
-        """Switches the photo close-ups on (once): the photo's background colour and square crop, read now."""
-        if self.pairs_on:
-            return
-        self.pairs_on = True
-        try:
-            self.pair_background = photo_background(self.image)
-        except Exception:  # noqa: BLE001  no colour: the white views stay
-            self.pair_background = None
-        try:
-            self.pair_square = photo_square(self.image)
-        except Exception:  # noqa: BLE001  no crop: the views go unpaired
-            self.pair_square = None
-
-    def photo_views(self, parent: Candidate) -> tuple[list[bytes], str]:
-        """The parent's four close-ups as rewrite_call shows them (painted and / or paired) and the note for the line before
-        them; the plain views and no note when the parent has none."""
-        if len(parent.views) != 4:
-            return parent.views, ""
-        shown, note = parent.views, ""
-        if self.pair_background and parent.painted is None and parent.white:
-            try:
-                paint = self.renderer.render_aid(parent.source, replace(FRONT_JUDGE, bg_color=self.pair_background))
-                parent.painted = painted_views(parent.white, paint)
-            except Exception:  # noqa: BLE001  the painted views are only an aid: the white ones go instead
-                parent.painted = []
-        if self.pair_background and parent.painted:
-            shown, note = parent.painted, PAINT_NOTE
-        if self.pair_square is not None:
-            try:
-                shown, note = [photo_pair(self.pair_square, view) for view in shown], note + PAIR_NOTE
-            except Exception:  # noqa: BLE001  the pairs are only an aid: the views go unpaired
-                pass
-        return shown, note
-
     def vertex_call(self, request_id: int, raw: str, count: int) -> Call:
         """The repair of a module rejected only for its vertex count: SEARCH/REPLACE edits of that module (the patch
         rounds' reply format and system text) at VERTEX_EFFORT, quoting the validator's count and the cap."""
@@ -1348,7 +1279,6 @@ class Pipeline:
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
         candidate.shots = judge_shots(front)[:2]
-        candidate.white = front  # kept to frame the painted close-ups (no request changes)
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
@@ -1583,8 +1513,6 @@ class Pipeline:
                 break
             if index >= LATE_FROM and not self.rules.on:
                 self.rules.switch(True)  # this pipeline's late-round rules from step index LATE_FROM on (planner included)
-            if index >= PAIR_STEP:
-                self.pairs_start()  # photo close-ups on from this round, before the planner fits it
             if index:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
